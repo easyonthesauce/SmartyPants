@@ -1,107 +1,238 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { startVoiceSession, VoiceMode } from './convai'
-import { Episode, episodes } from './episodes/episodes'
-import GameEngine from './components/GameEngine'
-import EpisodeCard from './components/EpisodeCard'
+import React, { useEffect, useMemo, useState } from 'react'
+import './styles.css'
+import { WORLDS, BADGES, World, Badge, PIP_HELLO } from './data'
+import * as R from './rewards'
+import { Sfx, say, setCaptionHandler, setMuted, isMuted, unlockAudio, stopTalking } from './audio'
+import { makeSkyDecor, confetti } from './fx'
+import Pip, { Mood } from './Pip'
+import PickGame from './PickGame'
+import TreasureHunt from './TreasureHunt'
 
-type Props = { voiceMode: VoiceMode }
+type Screen = 'start' | 'map' | 'play'
 
-export default function App({ voiceMode }: Props){
-  const [status, setStatus] = useState('disconnected')
-  const [transcripts, setTranscripts] = useState<Array<{role:'user'|'assistant', text:string, tentative?:boolean}>>([])
-  const [active, setActive] = useState<Episode>(episodes[0])
-  const [level, setLevel] = useState(0)
-  const [connected, setConnected] = useState(false)
+export default function App() {
+  const [screen, setScreen] = useState<Screen>('start')
+  const [savedata, setSavedata] = useState<R.Save>(() => R.load())
+  const [world, setWorld] = useState<World | null>(null)
+  const [mood, setMood] = useState<Mood>('idle')
+  const [caption, setCaption] = useState('')
+  const [muted, setMutedState] = useState(isMuted())
+  const [showBook, setShowBook] = useState(false)
+  const [wonBadge, setWonBadge] = useState<Badge | null>(null)
+  const [justWonIds, setJustWonIds] = useState<string[]>([])
 
-  const clientApi = useMemo(()=> ({
-    play_animation: ({ name }: {name:string}) => {
-      // could trigger named animations in the UI
-      console.log('play_animation', name)
-      pulse()
-    },
-    start_game: ({ episodeId, level }: {episodeId:string, level?:number}) => {
-      const ep = episodes.find(e=> e.id === episodeId)
-      if(ep){ setActive(ep); if(typeof level === 'number') setLevel(level) }
-    },
-    set_difficulty: ({ level }: {level:number}) => setLevel(level),
-    switch_episode: ({ episodeId }: {episodeId:string}) => {
-      const ep = episodes.find(e=> e.id === episodeId)
-      if(ep) setActive(ep)
-    },
-    show_celebration: () => confetti()
-  }), [])
+  const decor = useMemo(() => makeSkyDecor(), [])
 
-  function onTranscript(t: string, role: 'user'|'assistant', tentative?:boolean){
-    setTranscripts(prev=> [...prev.slice(-8), { role, text: t, tentative }])
+  // wire captions
+  useEffect(() => {
+    setCaptionHandler((t) => {
+      setCaption(t)
+      window.clearTimeout((window as any).__capT)
+      ;(window as any).__capT = window.setTimeout(() => setCaption(''), 4200)
+    })
+  }, [])
+
+  function begin() {
+    unlockAudio()
+    Sfx.whoosh()
+    setScreen('map')
+    const hi = PIP_HELLO[(Math.random() * PIP_HELLO.length) | 0]
+    setMood('talk')
+    say(hi).then(() => setMood('idle'))
   }
 
-  async function connect(){
-    const session = await startVoiceSession(voiceMode, clientApi, setStatus, onTranscript)
-    ;(window as any).__tpSession = session
-    setConnected(true)
-  }
-  function disconnect(){
-    (window as any).__tpSession?.endSession?.()
-    setConnected(false)
-  }
-
-  // simple sparkle effect on hover
-  function pulse(){
-    const el = document.querySelector('.sparkle') as HTMLElement
-    if(!el) return
-    el.style.setProperty('opacity', '1')
-    setTimeout(()=> el.style.removeProperty('opacity'), 400)
+  function openWorld(w: World) {
+    if (!R.isWorldUnlocked(savedata, w.id)) {
+      Sfx.wrong()
+      const need = R.starsToUnlock(w.id) - savedata.stars
+      setMood('think')
+      say(`Ooh, this world is locked! Earn ${need} more star${need === 1 ? '' : 's'} to open it!`).then(() => setMood('idle'))
+      return
+    }
+    Sfx.whoosh()
+    setWorld(w)
+    setScreen('play')
   }
 
-  function confetti(){
-    const el = document.querySelector('#celebrate') as HTMLElement
-    if(!el) return
-    el.animate([{ transform:'scale(0.9)' }, { transform:'scale(1.05)' }, { transform:'scale(1)' }], { duration: 500, easing: 'cubic-bezier(.2,.8,.2,1)' })
+  function backToMap() {
+    stopTalking()
+    setWorld(null)
+    setScreen('map')
+    setMood('idle')
   }
 
-  const latest = episodes[0]
-  const back = episodes.slice(1, 4)
+  /** Called by games when a round/level is won. */
+  function handleWin(stars: number, completed: boolean) {
+    if (!world) return
+    Sfx.star()
+    const { save: next, newBadges } = R.award(savedata, { stars, worldId: world.id, completed })
+    setSavedata(next)
+    if (newBadges.length) {
+      // celebrate the first new badge
+      setJustWonIds(ids => [...ids, ...newBadges.map(b => b.id)])
+      setTimeout(() => {
+        Sfx.unlock()
+        confetti(120)
+        setWonBadge(newBadges[0])
+        say(`You unlocked a new sticker — ${newBadges[0].name}!`)
+      }, 700)
+    }
+  }
+
+  function toggleMute() {
+    const m = !muted
+    setMutedState(m)
+    setMuted(m)
+    if (!m) say('Yay, you can hear me again!')
+  }
+
+  function toggleFullscreen() {
+    const el = document.documentElement
+    if (!document.fullscreenElement) el.requestFullscreen?.().catch(() => {})
+    else document.exitFullscreen?.()
+  }
+
+  const barPct = Math.round(R.barProgress(savedata.stars) * 100)
 
   return (
-    <div style={{padding:'24px', maxWidth: 1200, margin: '0 auto'}}>
-      <div className="sparkle"></div>
-      <header style={{display:'flex', alignItems:'center', gap:16, marginBottom:24}}>
-        <div style={{fontSize:28, fontWeight:800, letterSpacing:.5}}>Teachers<span style={{color:'#7ae3ff'}}>Pet</span></div>
-        <span className="pill">Ages 1–5</span>
-        <div style={{marginLeft:'auto'}}>
-          <button className="btn" onClick={connected ? disconnect : connect}>{connected ? 'Stop Talking' : 'Start Talking'}</button>
-          <span style={{marginLeft:12, opacity:.7, fontSize:12}}>{status}</span>
+    <>
+      {/* ---------- living sky ---------- */}
+      <div className="sky">
+        <div className="blob b1" /><div className="blob b2" /><div className="blob b3" />
+        <div className="stars">
+          {decor.stars.map((s, i) => (
+            <span key={i} className="star" style={{ left: s.left, top: s.top, width: s.size, height: s.size, animationDelay: s.delay }} />
+          ))}
         </div>
-      </header>
+        {decor.bubbles.map((b, i) => (
+          <span key={i} className="bubble" style={{ left: b.left, width: b.size, height: b.size, animationDuration: b.dur, animationDelay: b.delay }} />
+        ))}
+      </div>
 
-      <main className="grid" style={{gridTemplateColumns:'1.2fr .8fr'}}>
-        <section className="card" style={{padding:16, position:'relative', overflow:'hidden'}}>
-          <div style={{display:'flex', alignItems:'center', gap:12, marginBottom:12}}>
-            <div style={{fontSize:18, fontWeight:700}}>Latest Episode</div>
-            <span className="pill">{latest.title}</span>
+      <div className="app">
+        {/* ---------- top bar ---------- */}
+        {screen !== 'start' && (
+          <div className="topbar">
+            <div className="brand"><span className="logo-star">⭐</span> Pip's Wonder Quest</div>
+            <div className="spacer" />
+            <div className="star-pill"><span className="icon">⭐</span>{savedata.stars}</div>
+            <button className="iconbtn" title="Sticker book" onClick={() => { Sfx.pop(); setShowBook(true) }}>📔</button>
+            <button className="iconbtn" title={muted ? 'Unmute' : 'Mute'} onClick={toggleMute}>{muted ? '🔇' : '🔊'}</button>
+            <button className="iconbtn" title="Fullscreen" onClick={toggleFullscreen}>⛶</button>
           </div>
-          <EpisodeCard episode={latest} onPlay={()=> setActive(latest)} />
-          <div style={{height:12}}/>
-          <GameEngine episode={active} level={level} onLevelUp={()=> setLevel(l=> l+1)} />
-          <div id="celebrate" style={{position:'absolute', right:16, bottom:16, fontSize:12, opacity:.6}}>✨ celebration</div>
-        </section>
+        )}
 
-        <aside className="card" style={{padding:16}}>
-          <div style={{fontSize:18, fontWeight:700, marginBottom:12}}>Previously</div>
-          <div className="grid" style={{gridTemplateColumns:'1fr', gap:12}}>
-            {back.map(ep=> <EpisodeCard key={ep.id} episode={ep} onPlay={()=> setActive(ep)} />)}
-          </div>
-
-          <div style={{marginTop:16}}>
-            <div style={{fontWeight:700, marginBottom:8}}>Live captions</div>
-            <div style={{fontSize:12, lineHeight:1.3, maxHeight: 120, overflowY:'auto', padding:12, background:'#0f162c', borderRadius:12, border:'1px solid #1c2b55'}}>
-              {transcripts.map((t,i)=> <div key={i} style={{opacity:t.tentative?.valueOf()?0.6:1}}><b>{t.role}:</b> {t.text}</div>)}
+        {/* ---------- reward bar ---------- */}
+        {screen === 'map' && (
+          <div className="rewardbar-wrap" style={{ marginBottom: 6 }}>
+            <div className="rewardbar"><div className="fill" style={{ width: barPct + '%' }} /></div>
+            <div className="center muted" style={{ fontSize: 13, marginTop: 4 }}>
+              Fill the rainbow to win a sticker! 🌈
             </div>
           </div>
-        </aside>
-      </main>
+        )}
 
-      <footer style={{opacity:.7, marginTop:24, fontSize:12}}>Prototype for demo purposes only. Voices powered by ElevenLabs.</footer>
-    </div>
+        {/* ---------- screens ---------- */}
+        {screen === 'start' && (
+          <div className="scene">
+            <div className="startgate">
+              <div style={{ display: 'grid', placeItems: 'center', marginBottom: 6 }}>
+                <Pip mood="idle" size={220} onPoke={() => { unlockAudio(); Sfx.pop(); setMood('happy'); setTimeout(() => setMood('idle'), 700) }} />
+              </div>
+              <div className="title"><span className="a">Pip's</span> <span className="b">Wonder Quest</span></div>
+              <div className="sub">A magical adventure of colours, shapes, numbers & treasure! ✨</div>
+              <button className="bigbtn" onClick={begin} style={{ fontSize: 'clamp(22px,4vw,34px)' }}>▶ Let's Play!</button>
+              <div className="muted center" style={{ marginTop: 18, fontSize: 13 }}>Tip: tap ⛶ for fullscreen • best with sound on 🔊</div>
+            </div>
+          </div>
+        )}
+
+        {screen === 'map' && (
+          <div className="scene">
+            <div className="worldgrid">
+              {WORLDS.map(w => {
+                const unlocked = R.isWorldUnlocked(savedata, w.id)
+                const earned = savedata.worldStars[w.id] || 0
+                return (
+                  <div
+                    key={w.id}
+                    className={`worldcard ${unlocked ? '' : 'locked'}`}
+                    style={{ background: w.bg }}
+                    onClick={() => openWorld(w)}
+                  >
+                    {!unlocked && <div className="lockbadge">🔒</div>}
+                    <div className="wemoji">{w.emoji}</div>
+                    <div className="wtitle">{w.title}</div>
+                    <div className="wsub">{w.sub}</div>
+                    <div className="stars-row">
+                      {unlocked
+                        ? '⭐'.repeat(Math.min(3, earned)) + '☆'.repeat(Math.max(0, 3 - Math.min(3, earned)))
+                        : `needs ${R.starsToUnlock(w.id)} ⭐`}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        )}
+
+        {screen === 'play' && world && world.kind === 'pick' && (
+          <PickGame world={world} onWin={handleWin} onExit={backToMap} setMood={setMood} />
+        )}
+        {screen === 'play' && world && world.kind === 'hunt' && (
+          <TreasureHunt targets={world.hunt || []} onWin={handleWin} onExit={backToMap} setMood={setMood} />
+        )}
+      </div>
+
+      {/* ---------- floating Pip on map (companion) ---------- */}
+      {screen === 'map' && (
+        <div style={{ position: 'fixed', bottom: 8, right: 14, zIndex: 30 }}>
+          <Pip mood={mood} size={120} onPoke={() => { Sfx.pop(); setMood('happy'); say('Hee hee, that tickles!').then(() => setMood('idle')) }} />
+        </div>
+      )}
+
+      {/* ---------- caption ---------- */}
+      {caption && !muted && <div className="caption">💬 {caption}</div>}
+
+      {/* ---------- sticker book ---------- */}
+      {showBook && (
+        <div className="overlay" onClick={() => setShowBook(false)}>
+          <div className="sheet" onClick={e => e.stopPropagation()}>
+            <h2>📔 My Sticker Book</h2>
+            <p className="muted">You have <b>{savedata.stars}</b> stars and <b>{savedata.badges.length}</b> of {BADGES.length} stickers!</p>
+            <div className="stickerwall">
+              {BADGES.map(b => {
+                const have = savedata.badges.includes(b.id)
+                return (
+                  <div key={b.id} className={`sticker ${have ? '' : 'locked'} ${justWonIds.includes(b.id) ? 'justwon' : ''}`}>
+                    <span>{b.emoji}</span>
+                    <span className="stname">{have ? b.name : '???'}</span>
+                  </div>
+                )
+              })}
+            </div>
+            <div style={{ marginTop: 22 }}>
+              <button className="bigbtn green" onClick={() => { Sfx.pop(); setShowBook(false) }}>Done!</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ---------- new badge celebration ---------- */}
+      {wonBadge && (
+        <div className="overlay" onClick={() => setWonBadge(null)}>
+          <div className="sheet" onClick={e => e.stopPropagation()} style={{ maxWidth: 440 }}>
+            <h2>New Sticker! 🎉</h2>
+            <div className="sticker justwon" style={{ width: 140, height: 140, margin: '18px auto', fontSize: 72 }}>
+              <span>{wonBadge.emoji}</span>
+            </div>
+            <div style={{ fontFamily: 'Baloo 2', fontWeight: 800, fontSize: 28, color: 'var(--purple)' }}>{wonBadge.name}</div>
+            <div style={{ marginTop: 20 }}>
+              <button className="bigbtn" onClick={() => { Sfx.pop(); setWonBadge(null) }}>Yay! ⭐</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
   )
 }
